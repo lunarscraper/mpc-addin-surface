@@ -22,6 +22,9 @@ max_lines=400
 # The button (its code, hex, as the log shows it: "in hw:0,0,1  90 xx 7F") that switches matrix mode on and off.
 # It never reaches MPC. Empty or off = no matrix mode. Meant for Stop All: find its code first (see README).
 matrix_button=
+# Code (hex) of the top launch button; the 8 launch buttons belong to the plugin on the pads while matrix
+# mode is on (e.g. Matrix: track bank, follow, page, pattern, mute). off = they stay MPC's.
+launch_base=38
 # Tempo of the test sequencer's playhead (16th notes).
 matrix_bpm=120
 # The outputs that take the pad colours and the button lights (exact ALSA names, from the log).

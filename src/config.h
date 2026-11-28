@@ -37,6 +37,7 @@ typedef struct {
   int tap_ms, gap_ms;   /* how long a tap holds the button; pause between steps */
 
   int matrix_button;    /* the button (its code) that switches matrix mode; -1 = no matrix mode */
+  int launch_base;      /* code of the top launch button (8 in a row); -1 = leave them to MPC */
   int matrix_bpm;       /* tempo of the test sequencer's playhead (16th notes) */
   char pads_out[32];    /* the output that takes the pad colours (exact ALSA name) */
   char buttons_out[32]; /* the output that takes the button lights (exact ALSA name) */

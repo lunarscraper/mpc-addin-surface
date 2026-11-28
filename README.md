@@ -16,6 +16,15 @@ also die Lichter der Pads und Tasten. Lange SysEx-Meldungen stehen bis 256 Byte 
 mehrfach hintereinander wird zu einer Zeile `(same message N more time(s))` zusammengefasst. Zweck: herausfinden, ob
 sich die 64 Clip-Pads einzeln einfärben lassen (Grundlage für den Matrix-Sequencer auf den Force-Pads).
 
+## Pads für Plugins (0.5.0)
+
+Ab 0.5.0 bietet das Addin die Pads einem Plugin an (Schnittstelle `forcepads_api`, Datei
+`src/forcepads.h`, gleiche Datei im Plugin). Ein Plugin wie **Matrix 0.2.0** malt dann im Matrix-Modus
+seine Spuren und Steps auf die 64 Pads und bekommt die Pad-Drücke. Die 8 **Launch-Tasten** gehören im
+Matrix-Modus ebenfalls dem Plugin (`launch_base=38`, Code der obersten Taste); ihr Licht steuert das
+Plugin, beim Zurückschalten bekommen sie das Licht der Force zurück. Malt kein Plugin, zeigt der
+Matrix-Modus wie in 0.4.0 den Test-Sequencer, und die Launch-Tasten bleiben dunkel.
+
 ## Matrix-Modus (0.4.0)
 
 Eine Taste (gedacht: **Stop All**) schaltet die 64 Clip-Pads von der Force auf einen Step-Sequencer im Addin um und
@@ -73,7 +82,7 @@ Am EC4 also drei Encoder-Taster auf Kanal 16 mit CC 102, 103, 104 legen (drücke
 ## Bauen (GitHub Actions)
 
 1. Den Inhalt dieses Ordners ins Repo hochladen (vorhandene Dateien überschreiben). Der Ordner `.github` muss mit hoch.
-2. **Actions > Release > Run workflow**, Version `0.4.0`. Ergebnis: ein Release-Entwurf mit der Installations-ZIP.
+2. **Actions > Release > Run workflow**, Version `0.5.0`. Ergebnis: ein Release-Entwurf mit der Installations-ZIP.
 
 ## Installieren
 

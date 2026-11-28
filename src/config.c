@@ -44,6 +44,7 @@ void mpcsf_cfg_defaults(mpcsf_cfg *c) {
   c->gap_ms = 15;
   c->matrix_button = -1;
   c->matrix_bpm = 120;
+  c->launch_base = 0x38;
   strcpy(c->pads_out, "hw:0,0,0");
   strcpy(c->buttons_out, "hw:0,0,1");
   default_maps(c);
@@ -172,6 +173,11 @@ int mpcsf_cfg_load(mpcsf_cfg *c, const char *path, char *err, size_t errn) {
         uint8_t n;
         if (!*v || !strcmp(v, "off")) { c->matrix_button = -1; r = 0; }
         else if (!hex_note(v, &n)) { c->matrix_button = n; r = 0; }
+      }
+      else if (!strcmp(k, "launch_base")) {
+        uint8_t n;
+        if (!strcmp(v, "off")) { c->launch_base = -1; r = 0; }
+        else if (!hex_note(v, &n) && n <= 120) { c->launch_base = n; r = 0; }
       }
       else if (!strcmp(k, "matrix_bpm")) r = to_int(v, 40, 300, &c->matrix_bpm);
       else if (!strcmp(k, "pads_out")) r = *v ? set_str(c->pads_out, sizeof c->pads_out, v) : -1;

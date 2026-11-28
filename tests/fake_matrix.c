@@ -14,6 +14,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include "t.h"
+#include "../src/forcepads.h"
+#include <time.h>
 
 typedef struct fake_rawmidi fake_rawmidi;
 int snd_rawmidi_open(fake_rawmidi **, fake_rawmidi **, const char *, int);
@@ -102,7 +104,7 @@ int main(int argc, char **argv) {
   CHECK_EQ(poll_read(buf, sizeof buf, 300), -2000);
   CHECK_EQ(t_on(), 1);
   usleep(150 * 1000);
-  CHECK(fake_cap_len[1] >= 9 && !memcmp(fake_cap[1] + fake_cap_len[1] - 3, "\xB0\x5F\x03", 3));
+  CHECK(memmem(fake_cap[1] + 6, (size_t)(fake_cap_len[1] - 6), "\xB0\x5F\x03", 3) != NULL);
   CHECK(count_colour_msgs(12) >= 64);                 /* the whole grid painted */
 
   /* 3. pads toggle steps and do not reach MPC; other notes (running status) and the heartbeat do */
@@ -137,6 +139,35 @@ int main(int argc, char **argv) {
   CHECK(memmem(fake_cap[0] + before, (size_t)(fake_cap_len[0] - before), c5b, sizeof c5b) == NULL);
   CHECK_EQ(snd_rawmidi_write(btn, "\xB0\x5F\x02", 3), 3);   /* MPC's light for the button: held back */
 
+  /* 4b. a plugin paints: its colours reach the pads, pads and launch buttons become its events */
+  forcepads_api_fn api = (forcepads_api_fn)dlsym(RTLD_DEFAULT, FORCEPADS_SYMBOL);
+  CHECK(api != NULL);
+  forcepads *fp = api ? api() : NULL;
+  CHECK(fp && fp->magic == FORCEPADS_MAGIC && fp->version == FORCEPADS_VERSION && FP_LOAD(fp->mode) == 1);
+  if (fp) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t zero = 0;
+    CHECK(__atomic_compare_exchange_n(&fp->owner, &zero, 77u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    for (int i = 0; i < 64; i++) { fp->rgb[i][0] = 9; fp->rgb[i][1] = (uint8_t)i; fp->rgb[i][2] = 1; }
+    fp->launch[2] = FP_LIGHT_ON;
+    FP_STORE(fp->beat_ms, (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+    FP_STORE(fp->frame, 1u);
+    usleep(80 * 1000);
+    CHECK(last_colour(17, rgb) >= 0 && !memcmp(rgb, "\x09\x11\x01", 3));
+    CHECK(memmem(fake_cap[1], (size_t)fake_cap_len[1], "\xB0\x3A\x02", 3) != NULL);   /* launch 3 lit */
+    uint64_t before_steps = t_steps();
+    fake_dev_write("\x99\x37\x50\x89\x37\x00\x90\x3B\x7F\x90\x3B\x00", 12);   /* pad 1, launch 4 */
+    CHECK_EQ(poll_read(buf, sizeof buf, 300), -2000);
+    CHECK_EQ(t_steps(), before_steps);                                    /* not the test sequencer */
+    CHECK_EQ(FP_LOAD(fp->ev_w) - FP_LOAD(fp->ev_r), 4u);
+    forcepads_ev e0 = fp->ev[fp->ev_r % FORCEPADS_EVQ], e2 = fp->ev[(fp->ev_r + 2) % FORCEPADS_EVQ];
+    CHECK(e0.kind == FP_PAD_ON && e0.idx == 1 && e0.vel == 0x50);
+    CHECK(e2.kind == FP_LAUNCH_ON && e2.idx == 3);
+    FP_STORE(fp->ev_r, FP_LOAD(fp->ev_w));
+    FP_STORE(fp->owner, 0u);
+  }
+
   /* 5. the button again: off; MPC's last colours come back, then MPC's writes pass again */
   fake_dev_write("\x90\x5F\x7F\x90\x5F\x00", 6);
   CHECK_EQ(poll_read(buf, sizeof buf, 300), -2000);
@@ -146,7 +177,7 @@ int main(int argc, char **argv) {
   CHECK(!memcmp(rgb, "\x01\x02\x03", 3));
   CHECK(last_colour(6, rgb) >= 0);
   CHECK(!memcmp(rgb, "\x00\x00\x00", 3));             /* never coloured by MPC: dark */
-  CHECK(!memcmp(fake_cap[1] + fake_cap_len[1] - 3, "\xB0\x5F\x02", 3));
+  CHECK(fake_cap_len[1] >= 27 && !memcmp(fake_cap[1] + fake_cap_len[1] - 27, "\xB0\x5F\x02\xB0\x38\x00", 6));
   int after = fake_cap_len[0];
   CHECK_EQ(snd_rawmidi_write(pads, c5, sizeof c5), (ssize_t)sizeof c5);
   CHECK_EQ(fake_cap_len[0], after + 12);
@@ -163,6 +194,7 @@ int main(int argc, char **argv) {
   CHECK(strstr(logtext, "matrix pad row 1 col 1 -> on") != NULL);
   CHECK(strstr(logtext, "matrix pad row 8 col 8 -> on") != NULL);
   CHECK(strstr(logtext, "matrix mode off") != NULL);
+  CHECK(strstr(logtext, "matrix: a plugin paints the pads (token 77)") != NULL);
   if (t_fail) fputs(logtext, stderr);
   T_DONE("matrix: pads switch over and back");
 }

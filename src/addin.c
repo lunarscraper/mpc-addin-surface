@@ -41,6 +41,7 @@
 
 #include "config.h"
 #include "filter.h"
+#include "forcepads.h"
 #include "log.h"
 #include "midi.h"
 #include "seq_abi.h"
@@ -99,7 +100,7 @@ static struct {
   mpcsf_flt pads_flt, btn_flt;
   int mx_pads;                     /* the sequencer owns the pads: MPC's pad colours are held back */
   uint8_t cache_rgb[64][3], cache_known[64];   /* the colours MPC last gave each pad */
-  int btn_val, btn_known;          /* the light MPC last gave the matrix button */
+  uint8_t btn_val[128], btn_known[128];        /* the lights MPC last gave the matrix and launch buttons */
 } g = {.qlock = PTHREAD_MUTEX_INITIALIZER, .once = PTHREAD_ONCE_INIT, .once_remote = PTHREAD_ONCE_INIT,
        .ilock = PTHREAD_MUTEX_INITIALIZER, .pipe_r = -1, .pipe_w = -1, .once_mx = PTHREAD_ONCE_INIT,
        .wlock = PTHREAD_MUTEX_INITIALIZER};
@@ -108,6 +109,33 @@ static struct {
  * F0 47 7F 40 65 00 04 <pad 0..63> <r> <g> <b> F7. Read from a Force (3.10.1) on 2026-11-28. */
 #define PAD_CH 9
 #define PAD_BASE 54
+
+/* The pads for a plugin (forcepads.h): exported, found by plugins with dlsym(RTLD_DEFAULT). */
+static forcepads g_fp = {.magic = FORCEPADS_MAGIC, .version = FORCEPADS_VERSION, .size = sizeof(forcepads)};
+
+EXPORT forcepads *forcepads_api(void) { return &g_fp; }
+
+static long long now_ms(void);
+
+/* a plugin paints the pads: it holds `owner` and its last frame is fresh */
+static int painter_alive(void) {
+  if (!FP_LOAD(g_fp.owner)) return 0;
+  long long beat = (long long)FP_LOAD(g_fp.beat_ms);
+  return now_ms() - beat < (long long)FORCEPADS_STALE_MS;
+}
+
+/* MPC's reading thread only (single producer); a full queue drops the event */
+static void fp_push(int kind, int idx, int vel) {
+  uint32_t w = g_fp.ev_w;
+  if (w - FP_LOAD(g_fp.ev_r) >= FORCEPADS_EVQ) return;
+  forcepads_ev *e = &g_fp.ev[w % FORCEPADS_EVQ];
+  e->kind = (uint8_t)kind; e->idx = (uint8_t)idx; e->vel = (uint8_t)vel; e->spare = 0;
+  FP_STORE(g_fp.ev_w, w + 1);
+}
+
+static int is_launch(int note) {
+  return g.cfg.launch_base >= 0 && note >= g.cfg.launch_base && note < g.cfg.launch_base + 8;
+}
 
 /* ---- real functions ------------------------------------------------------------------------- */
 
@@ -368,13 +396,26 @@ static void pend_add(const uint8_t *p, size_t n) {
 static int judge_in(void *ctx, const uint8_t *m, uint32_t n) {
   (void)ctx;
   uint8_t hi = m[0] & 0xF0, ch = m[0] & 0x0F;
+  int on = hi == 0x90 && n == 3 && m[2];
   if (n == 3 && (hi == 0x90 || hi == 0x80) && ch == 0 && m[1] == g.cfg.matrix_button) {
-    if (hi == 0x90 && m[2]) atomic_store(&g.mx_on, !atomic_load(&g.mx_on));
+    if (on) {
+      int now_on = !atomic_load(&g.mx_on);
+      atomic_store(&g.mx_on, now_on);
+      FP_STORE(g_fp.mode, (uint32_t)now_on);
+    }
     return 0;
   }
-  if (!atomic_load(&g.mx_on) || ch != PAD_CH) return 1;
+  if (!atomic_load(&g.mx_on)) return 1;
+  if (n == 3 && (hi == 0x90 || hi == 0x80) && ch == 0 && is_launch(m[1])) {
+    if (painter_alive()) fp_push(on ? FP_LAUNCH_ON : FP_LAUNCH_OFF, m[1] - g.cfg.launch_base, on ? m[2] : 0);
+    return 0;
+  }
+  if (ch != PAD_CH) return 1;
   if (n == 3 && (hi == 0x90 || hi == 0x80 || hi == 0xA0) && m[1] >= PAD_BASE && m[1] < PAD_BASE + 64) {
-    if (hi == 0x90 && m[2]) atomic_fetch_xor(&g.steps, 1ull << (m[1] - PAD_BASE));
+    int pad = m[1] - PAD_BASE;
+    if (hi == 0xA0) return 0;                              /* pad pressure */
+    if (painter_alive()) fp_push(on ? FP_PAD_ON : FP_PAD_OFF, pad, on ? m[2] : 0);
+    else if (on) atomic_fetch_xor(&g.steps, 1ull << pad);  /* no plugin: the test sequencer */
     return 0;
   }
   return hi != 0xD0;                                       /* pad pressure */
@@ -589,8 +630,8 @@ static int judge_pads(void *ctx, const uint8_t *m, uint32_t n) {
 
 static int judge_btn(void *ctx, const uint8_t *m, uint32_t n) {
   (void)ctx;
-  if (n == 3 && m[0] == 0xB0 && m[1] == g.cfg.matrix_button) {
-    g.btn_val = m[2]; g.btn_known = 1;
+  if (n == 3 && m[0] == 0xB0 && (m[1] == g.cfg.matrix_button || is_launch(m[1]))) {
+    g.btn_val[m[1]] = m[2]; g.btn_known[m[1]] = 1;
     return !g.mx_pads;
   }
   return 1;
@@ -636,8 +677,15 @@ static int give_back(void) {
   for (int i = 0; i < 64; i++) n += pad_msg(buf + n, i, g.cache_known[i] ? g.cache_rgb[i] : black);
   int ok = own_write(1, buf, n) == 0;
   if (ok) {
-    uint8_t b[3] = {0xB0, (uint8_t)g.cfg.matrix_button, (uint8_t)(g.btn_known ? g.btn_val : 1)};
-    own_write(0, b, 3);
+    uint8_t b[27];
+    size_t k = 0;
+    int mb = g.cfg.matrix_button;
+    b[k++] = 0xB0; b[k++] = (uint8_t)mb; b[k++] = g.btn_known[mb] ? g.btn_val[mb] : 1;
+    for (int i = 0; i < 8 && g.cfg.launch_base >= 0; i++) {
+      int c = g.cfg.launch_base + i;
+      b[k++] = 0xB0; b[k++] = (uint8_t)c; b[k++] = g.btn_known[c] ? g.btn_val[c] : 0;
+    }
+    own_write(0, b, k);
     g.mx_pads = 0;
   }
   pthread_mutex_unlock(&g.wlock);
@@ -647,7 +695,8 @@ static int give_back(void) {
 static void *matrix_main(void *arg) {
   (void)arg;
   uint8_t want[64][3], sent[64][3], buf[64 * 12];
-  int shown = 0, col = 0, ok_sent = 0;
+  uint8_t lwant[8], lsent[8];
+  int shown = 0, col = 0, ok_sent = 0, lok = 0, painter = -1;
   uint64_t last_steps = atomic_load(&g.steps);
   long long next = 0;
   for (;;) {
@@ -659,7 +708,7 @@ static void *matrix_main(void *arg) {
       uint8_t b[3] = {0xB0, (uint8_t)g.cfg.matrix_button, 3};
       own_write(0, b, 3);
       pthread_mutex_unlock(&g.wlock);
-      shown = 1; ok_sent = 0; col = 0; next = now_ms();
+      shown = 1; ok_sent = 0; lok = 0; col = 0; next = now_ms(); painter = -1;
       mpcsf_log("matrix mode on: the pads belong to the test sequencer");
     } else if (!on && shown) {
       if (!give_back()) continue;                         /* MPC is mid-message: next round */
@@ -667,6 +716,16 @@ static void *matrix_main(void *arg) {
       mpcsf_log("matrix mode off: the pads are MPC's again");
     }
     if (!shown) continue;
+    int p = painter_alive();
+    if (p != painter) {
+      if (p) mpcsf_log("matrix: a plugin paints the pads (token %u)", (unsigned)FP_LOAD(g_fp.owner));
+      else mpcsf_log("matrix: no plugin paints the pads, test sequencer");
+      painter = p; ok_sent = 0; lok = 0;
+    }
+    if (p) {
+      memcpy(want, g_fp.rgb, sizeof want);
+      memcpy(lwant, g_fp.launch, sizeof lwant);
+    }
     uint64_t st = atomic_load(&g.steps);
     for (int i = 0; i < 64 && st != last_steps; i++)
       if (((st ^ last_steps) >> i) & 1)
@@ -678,7 +737,19 @@ static void *matrix_main(void *arg) {
       next += 60000 / (g.cfg.matrix_bpm * 4);
       if (next <= t) next = t + 1;
     }
-    render(st, col, want);
+    if (!p) { render(st, col, want); memset(lwant, 0, sizeof lwant); }
+    if (g.cfg.launch_base >= 0 && (!lok || memcmp(lwant, lsent, sizeof lwant))) {
+      static const uint8_t light[3] = {0, 1, 2};
+      uint8_t b[24];
+      size_t k = 0;
+      for (int i = 0; i < 8; i++) {
+        b[k++] = 0xB0; b[k++] = (uint8_t)(g.cfg.launch_base + i); b[k++] = light[lwant[i] < 3 ? lwant[i] : 0];
+      }
+      pthread_mutex_lock(&g.wlock);
+      int ok = own_write(0, b, k) == 0;
+      pthread_mutex_unlock(&g.wlock);
+      if (ok) { memcpy(lsent, lwant, sizeof lsent); lok = 1; }
+    }
     size_t n = 0;
     for (int i = 0; i < 64; i++)
       if (!ok_sent || memcmp(want[i], sent[i], 3)) n += pad_msg(buf + n, i, want[i]);
