@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 IMAGE=${IMAGE:-arm32v7/gcc:11-bullseye}
 OUT=build/armhf
 mkdir -p "$OUT"
-SRCS="src/addin.c src/midi.c src/log.c src/config.c"
+SRCS="src/addin.c src/midi.c src/log.c src/config.c src/filter.c"
 
 docker run --rm --platform linux/arm/v7 -u "$(id -u):$(id -g)" -v "$PWD:/w" -w /w "$IMAGE" sh -c "
   set -e

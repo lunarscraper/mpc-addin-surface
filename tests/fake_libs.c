@@ -8,13 +8,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include "../src/seq_abi.h"
 
-typedef struct { int is_input, nonblock; } fake_rawmidi;
+typedef struct { int is_input, nonblock; char name[16]; } fake_rawmidi;
 
 int fake_open_calls, fake_close_calls;
 static int dev[2] = {-1, -1}, evp[2] = {-1, -1};
@@ -31,14 +32,20 @@ int snd_rawmidi_open(fake_rawmidi **inp, fake_rawmidi **outp, const char *name, 
   fake_open_calls++;
   if (name && !strcmp(name, "hw:9,0,0")) return -ENOENT;
   if (inp) { *inp = calloc(1, sizeof **inp); (*inp)->is_input = 1; (*inp)->nonblock = (mode & 2) != 0; }
-  if (outp) *outp = calloc(1, sizeof **outp);
+  if (outp) { *outp = calloc(1, sizeof **outp); snprintf((*outp)->name, sizeof (*outp)->name, "%s", name ? name : "?"); }
   return 0;
 }
 int fake_written;
+unsigned char fake_cap[2][65536];   /* what reached hw:0,0,0 and hw:0,0,1 */
+int fake_cap_len[2];
 ssize_t snd_rawmidi_write(fake_rawmidi *h, const void *buf, size_t size) {
-  (void)buf;
   if (!h || h->is_input) return -EINVAL;
   fake_written += (int)size;
+  int k = !strcmp(h->name, "hw:0,0,0") ? 0 : !strcmp(h->name, "hw:0,0,1") ? 1 : -1;
+  if (k >= 0 && fake_cap_len[k] + (int)size <= (int)sizeof fake_cap[k]) {
+    memcpy(fake_cap[k] + fake_cap_len[k], buf, size);
+    fake_cap_len[k] += (int)size;
+  }
   return (ssize_t)size;
 }
 int snd_rawmidi_close(fake_rawmidi *h) { fake_close_calls++; free(h); return 0; }

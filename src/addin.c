@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "filter.h"
 #include "log.h"
 #include "midi.h"
 #include "seq_abi.h"
@@ -83,8 +84,30 @@ static struct {
   uint8_t inj[64];                 /* queued button messages, 3 bytes each */
   uint32_t inj_len;
   _Atomic unsigned long delivered;
+
+  /* matrix mode: the 64 pads belong to the addin's sequencer instead of MPC */
+  int mx;                          /* configured (matrix_button set) */
+  _Atomic int mx_on;               /* switched on by the matrix button (MPC's reading thread) */
+  _Atomic uint64_t steps;          /* test sequencer: bit row*8+col */
+  mpcsf_flt in_flt;                /* MPC's reading thread only */
+  uint8_t pend[4096];              /* filtered surface bytes not yet handed to MPC (reading thread) */
+  uint32_t pend_off;
+  _Atomic uint32_t pend_len;
+  pthread_once_t once_mx;
+  pthread_mutex_t wlock;           /* everything below; every write to the two outputs */
+  snd_rawmidi_t *pads_h, *btn_h;   /* MPC's outputs for pad colours and button lights */
+  mpcsf_flt pads_flt, btn_flt;
+  int mx_pads;                     /* the sequencer owns the pads: MPC's pad colours are held back */
+  uint8_t cache_rgb[64][3], cache_known[64];   /* the colours MPC last gave each pad */
+  int btn_val, btn_known;          /* the light MPC last gave the matrix button */
 } g = {.qlock = PTHREAD_MUTEX_INITIALIZER, .once = PTHREAD_ONCE_INIT, .once_remote = PTHREAD_ONCE_INIT,
-       .ilock = PTHREAD_MUTEX_INITIALIZER, .pipe_r = -1, .pipe_w = -1};
+       .ilock = PTHREAD_MUTEX_INITIALIZER, .pipe_r = -1, .pipe_w = -1, .once_mx = PTHREAD_ONCE_INIT,
+       .wlock = PTHREAD_MUTEX_INITIALIZER};
+
+/* The Force's pads: channel 10, notes 54 (top left) .. 117 (bottom right), row by row. Their colours:
+ * F0 47 7F 40 65 00 04 <pad 0..63> <r> <g> <b> F7. Read from a Force (3.10.1) on 2026-11-28. */
+#define PAD_CH 9
+#define PAD_BASE 54
 
 /* ---- real functions ------------------------------------------------------------------------- */
 
@@ -167,13 +190,27 @@ __attribute__((constructor)) static void mpcsf_ctor(void) {
     mpcsf_log("libasound poll functions not found; remote off, monitoring only");
     g.cfg.remote = 0;
   }
-  if (g.cfg.remote) {
+  g.mx = g.cfg.matrix_button >= 0;
+  if (g.mx && (!real_write || !real_pd_count || !real_pd || !real_pd_revents || !real_nonblock)) {
+    mpcsf_log("libasound write/poll functions not found; matrix mode off");
+    g.mx = 0;
+  }
+  if (g.cfg.remote || g.mx) {
     int p[2];
-    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) { mpcsf_log("pipe: %s; remote off", strerror(errno)); g.cfg.remote = 0; }
+    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+      mpcsf_log("pipe: %s; remote and matrix mode off", strerror(errno));
+      g.cfg.remote = 0; g.mx = 0;
+    }
     else { g.pipe_r = p[0]; g.pipe_w = p[1]; }
   }
   mpcsf_parser_init(&g.surf_parser);
+  mpcsf_flt_init(&g.in_flt);
   g.active = 1;
+  if (g.mx)
+    mpcsf_log("matrix mode: button %02X switches the pads (colours on %s, button light on %s), test sequencer %d bpm",
+              g.cfg.matrix_button, g.cfg.pads_out, g.cfg.buttons_out, g.cfg.matrix_bpm);
+  else
+    mpcsf_log("matrix mode off (no matrix_button in the config)");
   if (g.cfg.log_output && !real_write) {
     mpcsf_log("snd_rawmidi_write not found; outputs are not logged");
     g.cfg.log_output = 0;
@@ -291,6 +328,56 @@ static size_t take_inject(void *buf, size_t size) {
   if (!g.inj_len) drain_pipe();
   pthread_mutex_unlock(&g.ilock);
   return n;
+}
+
+/* ---- matrix mode: what MPC reads from the surface ------------------------------------------- */
+
+static void wake(void) {
+  ssize_t w = write(g.pipe_w, "x", 1);
+  (void)w;
+}
+
+/* MPC's reading thread: hand over filtered bytes; whatever does not fit waits for the next read. */
+static size_t take_pend(uint8_t *buf, size_t size) {
+  uint32_t len = atomic_load(&g.pend_len);
+  if (!len || !size) return 0;
+  size_t n = len < size ? len : size;
+  memcpy(buf, g.pend + g.pend_off, n);
+  mpcsf_msg m;
+  for (size_t i = 0; i < n; i++) mpcsf_parser_feed(&g.surf_parser, buf[i], &m);
+  g.pend_off += (uint32_t)n;
+  atomic_store(&g.pend_len, len - (uint32_t)n);
+  if (len - n) wake();                                   /* so MPC's poll comes back for the rest */
+  else g.pend_off = 0;
+  return n;
+}
+
+static void pend_add(const uint8_t *p, size_t n) {
+  uint32_t len = atomic_load(&g.pend_len);
+  if (g.pend_off && g.pend_off + len + n > sizeof g.pend) {
+    memmove(g.pend, g.pend + g.pend_off, len);
+    g.pend_off = 0;
+  }
+  if (g.pend_off + len + n > sizeof g.pend) { atomic_fetch_add(&g.dropped, 1); return; }   /* cannot happen with MPC reading */
+  memcpy(g.pend + g.pend_off + len, p, n);
+  atomic_store(&g.pend_len, len + (uint32_t)n);
+}
+
+/* Judges every whole message the surface sends (MPC's reading thread; no I/O here). The matrix
+ * button never reaches MPC; while matrix mode is on, neither do the pads. */
+static int judge_in(void *ctx, const uint8_t *m, uint32_t n) {
+  (void)ctx;
+  uint8_t hi = m[0] & 0xF0, ch = m[0] & 0x0F;
+  if (n == 3 && (hi == 0x90 || hi == 0x80) && ch == 0 && m[1] == g.cfg.matrix_button) {
+    if (hi == 0x90 && m[2]) atomic_store(&g.mx_on, !atomic_load(&g.mx_on));
+    return 0;
+  }
+  if (!atomic_load(&g.mx_on) || ch != PAD_CH) return 1;
+  if (n == 3 && (hi == 0x90 || hi == 0x80 || hi == 0xA0) && m[1] >= PAD_BASE && m[1] < PAD_BASE + 64) {
+    if (hi == 0x90 && m[2]) atomic_fetch_xor(&g.steps, 1ull << (m[1] - PAD_BASE));
+    return 0;
+  }
+  return hi != 0xD0;                                       /* pad pressure */
 }
 
 static int inject_pending(void) {
@@ -485,6 +572,125 @@ static void *remote_main(void *arg) {
   return NULL;
 }
 
+/* ---- matrix mode: lights ------------------------------------------------------------------------ */
+
+/* Under wlock (MPC's writing thread): judges every whole message MPC sends to the pads' or the
+ * buttons' output. Pad colours and the matrix button's light are always remembered; while the
+ * sequencer owns the pads they are held back. */
+static int judge_pads(void *ctx, const uint8_t *m, uint32_t n) {
+  (void)ctx;
+  if (n == 12 && m[0] == 0xF0 && m[1] == 0x47 && m[3] == 0x40 && m[4] == 0x65 && m[5] == 0 && m[6] == 4 && m[7] < 64) {
+    memcpy(g.cache_rgb[m[7]], m + 8, 3);
+    g.cache_known[m[7]] = 1;
+    return !g.mx_pads;
+  }
+  return 1;
+}
+
+static int judge_btn(void *ctx, const uint8_t *m, uint32_t n) {
+  (void)ctx;
+  if (n == 3 && m[0] == 0xB0 && m[1] == g.cfg.matrix_button) {
+    g.btn_val = m[2]; g.btn_known = 1;
+    return !g.mx_pads;
+  }
+  return 1;
+}
+
+/* Under wlock: the addin's own message, only between two of MPC's (never inside one). */
+static int own_write(int pads, const uint8_t *p, size_t n) {
+  snd_rawmidi_t *h = pads ? g.pads_h : g.btn_h;
+  if (!h || !mpcsf_flt_idle(pads ? &g.pads_flt : &g.btn_flt)) return -1;
+  return real_write(h, p, n) == (ssize_t)n ? 0 : -1;
+}
+
+static size_t pad_msg(uint8_t *o, int pad, const uint8_t rgb[3]) {
+  static const uint8_t head[7] = {0xF0, 0x47, 0x7F, 0x40, 0x65, 0x00, 0x04};
+  memcpy(o, head, 7);
+  o[7] = (uint8_t)pad; o[8] = rgb[0] & 0x7F; o[9] = rgb[1] & 0x7F; o[10] = rgb[2] & 0x7F; o[11] = 0xF7;
+  return 12;
+}
+
+static long long now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* The test sequencer's picture: each row its colour, steps bright, the rest dim, the playhead white. */
+static void render(uint64_t steps, int col, uint8_t out[64][3]) {
+  static const uint8_t row_rgb[8][3] = {{127, 0, 0}, {127, 40, 0}, {127, 110, 0}, {0, 127, 0},
+                                        {0, 127, 110}, {0, 30, 127}, {80, 0, 127}, {127, 0, 80}};
+  for (int i = 0; i < 64; i++) {
+    int r = i / 8, c = i % 8, on = (int)((steps >> i) & 1);
+    if (c == col) { uint8_t v = on ? 127 : 22; out[i][0] = out[i][1] = out[i][2] = v; continue; }
+    for (int k = 0; k < 3; k++) out[i][k] = on ? row_rgb[r][k] : (uint8_t)(row_rgb[r][k] / 14);
+  }
+}
+
+/* Gives the pads (and the button light) back to MPC: its last colours, then MPC's writes pass again. */
+static int give_back(void) {
+  static uint8_t buf[64 * 12 + 3];
+  size_t n = 0;
+  static const uint8_t black[3] = {0, 0, 0};
+  pthread_mutex_lock(&g.wlock);
+  for (int i = 0; i < 64; i++) n += pad_msg(buf + n, i, g.cache_known[i] ? g.cache_rgb[i] : black);
+  int ok = own_write(1, buf, n) == 0;
+  if (ok) {
+    uint8_t b[3] = {0xB0, (uint8_t)g.cfg.matrix_button, (uint8_t)(g.btn_known ? g.btn_val : 1)};
+    own_write(0, b, 3);
+    g.mx_pads = 0;
+  }
+  pthread_mutex_unlock(&g.wlock);
+  return ok;
+}
+
+static void *matrix_main(void *arg) {
+  (void)arg;
+  uint8_t want[64][3], sent[64][3], buf[64 * 12];
+  int shown = 0, col = 0, ok_sent = 0;
+  uint64_t last_steps = atomic_load(&g.steps);
+  long long next = 0;
+  for (;;) {
+    sleep_ms(5);
+    int on = atomic_load(&g.mx_on);
+    if (on && !shown) {
+      pthread_mutex_lock(&g.wlock);
+      g.mx_pads = 1;
+      uint8_t b[3] = {0xB0, (uint8_t)g.cfg.matrix_button, 3};
+      own_write(0, b, 3);
+      pthread_mutex_unlock(&g.wlock);
+      shown = 1; ok_sent = 0; col = 0; next = now_ms();
+      mpcsf_log("matrix mode on: the pads belong to the test sequencer");
+    } else if (!on && shown) {
+      if (!give_back()) continue;                         /* MPC is mid-message: next round */
+      shown = 0;
+      mpcsf_log("matrix mode off: the pads are MPC's again");
+    }
+    if (!shown) continue;
+    uint64_t st = atomic_load(&g.steps);
+    for (int i = 0; i < 64 && st != last_steps; i++)
+      if (((st ^ last_steps) >> i) & 1)
+        mpcsf_log("matrix pad row %d col %d -> %s", i / 8 + 1, i % 8 + 1, (st >> i) & 1 ? "on" : "off");
+    last_steps = st;
+    long long t = now_ms();
+    if (t >= next) {
+      col = (col + 1) & 7;
+      next += 60000 / (g.cfg.matrix_bpm * 4);
+      if (next <= t) next = t + 1;
+    }
+    render(st, col, want);
+    size_t n = 0;
+    for (int i = 0; i < 64; i++)
+      if (!ok_sent || memcmp(want[i], sent[i], 3)) n += pad_msg(buf + n, i, want[i]);
+    if (!n) continue;
+    pthread_mutex_lock(&g.wlock);
+    int ok = own_write(1, buf, n) == 0;
+    pthread_mutex_unlock(&g.wlock);
+    if (ok) { memcpy(sent, want, sizeof sent); ok_sent = 1; }
+  }
+  return NULL;
+}
+
 static void start_thread(void *(*fn)(void *), const char *name) {
   sigset_t all, old;
   sigfillset(&all);
@@ -504,6 +710,7 @@ static void start_thread(void *(*fn)(void *), const char *name) {
 
 static void start_logger(void) { start_thread(logger_main, "surface-log"); }
 static void start_remote(void) { start_thread(remote_main, "surface-remote"); }
+static void start_matrix(void) { start_thread(matrix_main, "surface-matrix"); }
 
 /* ---- hooks ------------------------------------------------------------------------------------ */
 
@@ -524,7 +731,7 @@ static int take_slot(snd_rawmidi_t *h, const char *nm, int out) {
 }
 
 static inline int is_surf(snd_rawmidi_t *h) {
-  return h && g.cfg.remote && atomic_load_explicit(&g.surf, memory_order_relaxed) == h;
+  return h && (g.cfg.remote || g.mx) && atomic_load_explicit(&g.surf, memory_order_relaxed) == h;
 }
 
 EXPORT int snd_rawmidi_open(snd_rawmidi_t **inp, snd_rawmidi_t **outp, const char *name, int mode) {
@@ -535,19 +742,31 @@ EXPORT int snd_rawmidi_open(snd_rawmidi_t **inp, snd_rawmidi_t **outp, const cha
   const char *nm = name ? name : "?";
   if (outp && *outp) {
     int out_logging = g.cfg.log_surface && g.cfg.log_output && take_slot(*outp, nm, 1);
-    if (!(inp && *inp)) mpcsf_log("output opened: %s%s", nm, out_logging ? " (logging)" : "");
-    else if (out_logging) mpcsf_log("output opened: %s (logging)", nm);
+    const char *role = "";
+    if (g.mx && (!strcmp(nm, g.cfg.pads_out) || !strcmp(nm, g.cfg.buttons_out))) {
+      int pads = !strcmp(nm, g.cfg.pads_out);
+      pthread_mutex_lock(&g.wlock);
+      if (pads) { g.pads_h = *outp; mpcsf_flt_init(&g.pads_flt); }
+      else { g.btn_h = *outp; mpcsf_flt_init(&g.btn_flt); }
+      pthread_mutex_unlock(&g.wlock);
+      role = pads ? " (pad colours)" : " (button lights)";
+      pthread_once(&g.once_mx, start_matrix);
+    }
+    if (!(inp && *inp)) mpcsf_log("output opened: %s%s%s", nm, out_logging ? " (logging)" : "", role);
+    else if (out_logging || *role) mpcsf_log("output opened: %s%s%s", nm, out_logging ? " (logging)" : "", role);
   }
   if (!(inp && *inp)) return r;
   int logging = g.cfg.log_surface && take_slot(*inp, nm, 0);
   int surface = 0;
-  if (g.cfg.remote && strstr(nm, g.cfg.surface)) {
+  if ((g.cfg.remote || g.mx) && strstr(nm, g.cfg.surface)) {
     snd_rawmidi_t *none = NULL;
     atomic_store(&g.surf_nonblock, (mode & MPCSF_RAWMIDI_NONBLOCK) != 0);
     if (atomic_compare_exchange_strong(&g.surf, &none, *inp)) {
       surface = 1;
       mpcsf_parser_init(&g.surf_parser);
-      pthread_once(&g.once_remote, start_remote);
+      mpcsf_flt_init(&g.in_flt);
+      atomic_store(&g.pend_len, 0); g.pend_off = 0;
+      if (g.cfg.remote) pthread_once(&g.once_remote, start_remote);
     }
   }
   mpcsf_log("input opened: %s%s%s%s", nm, outp && *outp ? " (with output)" : "", logging ? " (logging)" : "",
@@ -561,6 +780,12 @@ EXPORT int snd_rawmidi_close(snd_rawmidi_t *h) {
   if (g.active && h) {
     snd_rawmidi_t *want = h;
     if (atomic_compare_exchange_strong(&g.surf, &want, NULL)) mpcsf_log("control surface closed");
+    if (g.mx) {
+      pthread_mutex_lock(&g.wlock);
+      if (g.pads_h == h) g.pads_h = NULL;
+      if (g.btn_h == h) g.btn_h = NULL;
+      pthread_mutex_unlock(&g.wlock);
+    }
     for (int i = 0; i < MAX_SLOTS; i++) {
       want = h;
       if (atomic_compare_exchange_strong(&g.in[i].h, &want, NULL))
@@ -606,7 +831,8 @@ EXPORT int snd_rawmidi_poll_descriptors_revents(snd_rawmidi_t *h, struct pollfd 
   if (!is_surf(h) || !pfds || nfds < 2 || pfds[nfds - 1].fd != g.pipe_r) return real_pd_revents(h, pfds, nfds, revents);
   int r = real_pd_revents(h, pfds, nfds - 1, revents);
   if (r >= 0 && revents && (pfds[nfds - 1].revents & POLLIN)) {
-    if (inject_pending()) { if (surf_idle()) *revents |= POLLIN; }
+    if (atomic_load(&g.pend_len)) *revents |= POLLIN;    /* filtered surface bytes wait */
+    else if (inject_pending()) { if (surf_idle()) *revents |= POLLIN; }
     else drain_pipe();   /* stale wake-up */
   }
   return r;
@@ -637,9 +863,50 @@ static void tap(snd_rawmidi_t *h, const void *buf, size_t len) {
   pthread_mutex_unlock(&g.qlock);
 }
 
+/* Matrix mode: MPC reads the surface through the filter. Whole messages only, the matrix button
+ * never, the pads not while matrix mode is on. */
+static ssize_t mx_read(snd_rawmidi_t *h, uint8_t *buf, size_t size) {
+  static uint8_t tmp[512], fo[MPCSF_FLT_OUT_MAX(512)];   /* MPC's reading thread only */
+  for (;;) {
+    size_t n = take_pend(buf, size);
+    if (!n) n = take_inject(buf, size);
+    if (n) return (ssize_t)n;
+    int nb = atomic_load_explicit(&g.surf_nonblock, memory_order_relaxed);
+    if (!nb) {
+      /* blocking handle: wait for the device or for a queued button */
+      struct pollfd pfds[5];
+      int k = real_pd(h, pfds, 4);
+      if (k > 0 && k <= 4) {
+        pfds[k].fd = g.pipe_r; pfds[k].events = POLLIN; pfds[k].revents = 0;
+        int pr = poll(pfds, (nfds_t)k + 1, -1);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr > 0) {
+          int dev = 0;
+          for (int i = 0; i < k; i++) if (pfds[i].revents) dev = 1;
+          if (pfds[k].revents & POLLIN) {
+            if (atomic_load(&g.pend_len) || (inject_pending() && surf_idle())) continue;
+            if (!inject_pending()) { drain_pipe(); if (!dev) continue; }
+          }
+        }
+      }
+    }
+    size_t want = size >= 3 ? size * 2 / 3 : size;       /* room for written-out running status */
+    if (want > sizeof tmp) want = sizeof tmp;
+    ssize_t r = real_read(h, tmp, want);
+    if (r <= 0) return r;
+    tap(h, tmp, (size_t)r);
+    size_t m = mpcsf_flt_feed(&g.in_flt, tmp, (size_t)r, fo, judge_in, NULL);
+    if (m) pend_add(fo, m);
+    n = take_pend(buf, size);
+    if (n) return (ssize_t)n;
+    if (nb) return -EAGAIN;                              /* all of it was for the addin */
+  }
+}
+
 EXPORT ssize_t snd_rawmidi_read(snd_rawmidi_t *h, void *buf, size_t size) {
   if (!real_read) return -ENOSYS;
   if (!g.active) return real_read(h, buf, size);
+  if (g.mx && is_surf(h) && buf) return mx_read(h, buf, size);
   if (is_surf(h) && buf) {
     for (;;) {
       size_t n = take_inject(buf, size);
@@ -671,6 +938,25 @@ EXPORT ssize_t snd_rawmidi_read(snd_rawmidi_t *h, void *buf, size_t size) {
 EXPORT ssize_t snd_rawmidi_write(snd_rawmidi_t *h, const void *buf, size_t size) {
   if (!real_write) resolve_reals();
   if (!real_write) return -ENOSYS;
+  if (g.active && g.mx && h && buf) {
+    pthread_mutex_lock(&g.wlock);
+    int pads = h == g.pads_h, btn = h == g.btn_h;
+    if (pads || btn) {
+      /* through the filter: whole messages, pad colours and the button light remembered */
+      static uint8_t fo[MPCSF_FLT_OUT_MAX(256)];         /* under wlock */
+      const uint8_t *p = buf;
+      ssize_t res = (ssize_t)size;
+      for (size_t o = 0; o < size; o += 256) {
+        size_t k = size - o < 256 ? size - o : 256;
+        size_t n = mpcsf_flt_feed(pads ? &g.pads_flt : &g.btn_flt, p + o, k, fo, pads ? judge_pads : judge_btn, NULL);
+        if (n) { ssize_t w = real_write(h, fo, n); if (w < 0) { res = w; break; } }
+      }
+      pthread_mutex_unlock(&g.wlock);
+      if (res > 0 && g.cfg.log_output) tap(h, buf, size);
+      return res;
+    }
+    pthread_mutex_unlock(&g.wlock);
+  }
   ssize_t r = real_write(h, buf, size);
   if (r > 0 && g.active && g.cfg.log_output && buf) tap(h, buf, (size_t)r);
   return r;
@@ -681,4 +967,6 @@ EXPORT ssize_t snd_rawmidi_write(snd_rawmidi_t *h, const void *buf, size_t size)
 EXPORT int mpcsf_test_active(void) { return g.active; }
 EXPORT unsigned long mpcsf_test_chunks(void) { return atomic_load(&g.chunks); }
 EXPORT unsigned long mpcsf_test_delivered(void) { return atomic_load(&g.delivered); }
+EXPORT int mpcsf_test_matrix_on(void) { return atomic_load(&g.mx_on); }
+EXPORT unsigned long long mpcsf_test_steps(void) { return (unsigned long long)atomic_load(&g.steps); }
 #endif

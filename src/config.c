@@ -42,6 +42,10 @@ void mpcsf_cfg_defaults(mpcsf_cfg *c) {
   c->log_external = 1;
   c->tap_ms = 40;
   c->gap_ms = 15;
+  c->matrix_button = -1;
+  c->matrix_bpm = 120;
+  strcpy(c->pads_out, "hw:0,0,0");
+  strcpy(c->buttons_out, "hw:0,0,1");
   default_maps(c);
 }
 
@@ -164,6 +168,14 @@ int mpcsf_cfg_load(mpcsf_cfg *c, const char *path, char *err, size_t errn) {
       else if (!strcmp(k, "log_external")) r = to_int(v, 0, 1, &c->log_external);
       else if (!strcmp(k, "tap_ms")) r = to_int(v, 5, 1000, &c->tap_ms);
       else if (!strcmp(k, "gap_ms")) r = to_int(v, 1, 1000, &c->gap_ms);
+      else if (!strcmp(k, "matrix_button")) {
+        uint8_t n;
+        if (!*v || !strcmp(v, "off")) { c->matrix_button = -1; r = 0; }
+        else if (!hex_note(v, &n)) { c->matrix_button = n; r = 0; }
+      }
+      else if (!strcmp(k, "matrix_bpm")) r = to_int(v, 40, 300, &c->matrix_bpm);
+      else if (!strcmp(k, "pads_out")) r = *v ? set_str(c->pads_out, sizeof c->pads_out, v) : -1;
+      else if (!strcmp(k, "buttons_out")) r = *v ? set_str(c->buttons_out, sizeof c->buttons_out, v) : -1;
       else {
         int trig, ch, num;
         if (!parse_trigger(k, &trig, &ch, &num)) {

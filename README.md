@@ -16,6 +16,34 @@ also die Lichter der Pads und Tasten. Lange SysEx-Meldungen stehen bis 256 Byte 
 mehrfach hintereinander wird zu einer Zeile `(same message N more time(s))` zusammengefasst. Zweck: herausfinden, ob
 sich die 64 Clip-Pads einzeln einfärben lassen (Grundlage für den Matrix-Sequencer auf den Force-Pads).
 
+## Matrix-Modus (0.4.0)
+
+Eine Taste (gedacht: **Stop All**) schaltet die 64 Clip-Pads von der Force auf einen Step-Sequencer im Addin um und
+zurück. Version 0.4.0 enthält nur einen **Test-Sequencer ohne Ton**: ein weißes Lauflicht (Spalte für Spalte,
+`matrix_bpm`), jede Zeile in eigener Farbe, ein Pad-Druck schaltet den Step an oder aus. Er zeigt, dass Umschalten,
+Pads und Farben sauber laufen; danach wird er mit dem Matrix-Sequencer-Plugin verbunden.
+
+- Die Umschalt-Taste erreicht die Force nie (auch nicht im normalen Betrieb). Ihr Licht leuchtet im Matrix-Modus hell.
+- Im Matrix-Modus erreichen die Pad-Anschläge (Kanal 10, Noten 54–117) die Force nicht. Alles andere (Tasten, Regler,
+  Lebenszeichen der Bedienoberfläche) läuft unverändert durch.
+- Die Pad-Farben der Force werden im Matrix-Modus zurückgehalten, aber gemerkt. Beim Zurückschalten bekommen die Pads
+  sofort wieder die zuletzt von der Force gewünschten Farben.
+- Ohne `matrix_button` in `surface.conf` ist der Matrix-Modus aus; das Addin verhält sich dann wie 0.3.0.
+
+### Code der Taste finden und eintragen
+
+1. Addin installieren (siehe unten), Log leeren: `: > /data/mpc-addins/surface/surface.log`
+2. **Stop All** einmal drücken. Jetzt reagiert noch die Force darauf.
+3. `grep "in hw" /data/mpc-addins/surface/surface.log` zeigt eine Zeile `in hw:0,0,1  90 xx 7F`. `xx` ist der Code.
+4. In `/data/mpc-addins/surface/surface.conf` die Zeile `matrix_button=` zu `matrix_button=xx` ergänzen.
+5. `systemctl restart acvs` (startet die Force-Software neu; vorher Projekt speichern).
+
+### Matrix-Modus testen
+
+Stop All drücken: Die Pads zeigen das bunte Raster mit Lauflicht. Ein paar Pads drücken, sie leuchten hell. Stop All
+erneut: Die Pads zeigen wieder, was die Force zeigt. Das Log enthält `matrix mode on`, `matrix pad row … col … -> on`
+und `matrix mode off`.
+
 ## Pad-Test (0.3.0)
 
 1. Installieren (siehe unten), Force neu starten, ein Projekt öffnen und die **Matrix**-Ansicht aufrufen.
@@ -45,7 +73,7 @@ Am EC4 also drei Encoder-Taster auf Kanal 16 mit CC 102, 103, 104 legen (drücke
 ## Bauen (GitHub Actions)
 
 1. Den Inhalt dieses Ordners ins Repo hochladen (vorhandene Dateien überschreiben). Der Ordner `.github` muss mit hoch.
-2. **Actions > Release > Run workflow**, Version `0.3.0`. Ergebnis: ein Release-Entwurf mit der Installations-ZIP.
+2. **Actions > Release > Run workflow**, Version `0.4.0`. Ergebnis: ein Release-Entwurf mit der Installations-ZIP.
 
 ## Installieren
 
