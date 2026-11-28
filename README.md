@@ -8,7 +8,24 @@ Ein `LD_PRELOAD`-Addin für die Akai Force (und MPC-OS-Geräte) mit zwei Funktio
   man die Codes weiterer Tasten.
 
 **Stand:** Das Mithören (Version 0.1.0) läuft auf einer Force mit Firmware 3.9.1.0. Die Fernsteuerung (ab 0.2.0) ist
-bisher nur am PC gegen ein nachgebautes libasound getestet, **nicht auf einem Gerät**.
+bisher nur am PC gegen ein nachgebautes libasound getestet, **nicht auf einem Gerät**; in der mitgelieferten
+`surface.conf` ist sie seit 0.3.0 deshalb aus (`remote=0`).
+
+**Neu in 0.3.0:** Das Addin schreibt auch mit, was die MPC-Software **an** die Bedienoberfläche sendet (Zeilen `out …`),
+also die Lichter der Pads und Tasten. Lange SysEx-Meldungen stehen bis 256 Byte vollständig im Log. Dieselbe Meldung
+mehrfach hintereinander wird zu einer Zeile `(same message N more time(s))` zusammengefasst. Zweck: herausfinden, ob
+sich die 64 Clip-Pads einzeln einfärben lassen (Grundlage für den Matrix-Sequencer auf den Force-Pads).
+
+## Pad-Test (0.3.0)
+
+1. Installieren (siehe unten), Force neu starten, ein Projekt öffnen und die **Matrix**-Ansicht aufrufen.
+2. Log leeren: `: > /data/mpc-addins/surface/surface.log`
+3. Langsam, mit je **3 Sekunden Pause**: das Pad **oben links** drücken, dann **oben rechts**, dann **unten links**,
+   dann **unten rechts**.
+4. Einen Clip starten (Pad mit Clip antippen), 5 Sekunden laufen lassen, wieder stoppen.
+5. Log kopieren: `cp /data/mpc-addins/surface/surface.log /sdcard/surface-padtest.log` und die Datei schicken.
+
+Aus den Zeilen `in …` folgen die Notennummern der Pads, aus den Zeilen `out …` das Format der Pad-Farben.
 
 Gerüst, Installer und Build stammen von [mpc-addin-usb-audio](https://github.com/jacob-sabella/mpc-addin-usb-audio)
 und [mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins).
@@ -28,7 +45,7 @@ Am EC4 also drei Encoder-Taster auf Kanal 16 mit CC 102, 103, 104 legen (drücke
 ## Bauen (GitHub Actions)
 
 1. Den Inhalt dieses Ordners ins Repo hochladen (vorhandene Dateien überschreiben). Der Ordner `.github` muss mit hoch.
-2. **Actions > Release > Run workflow**, Version `0.2.0`. Ergebnis: ein Release-Entwurf mit der Installations-ZIP.
+2. **Actions > Release > Run workflow**, Version `0.3.0`. Ergebnis: ein Release-Entwurf mit der Installations-ZIP.
 
 ## Installieren
 

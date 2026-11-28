@@ -34,6 +34,7 @@ void mpcsf_cfg_defaults(mpcsf_cfg *c) {
   c->enabled = 1;
   strcpy(c->log_path, "auto");
   c->log_surface = 1;
+  c->log_output = 1;
   c->max_lines = 200;
   c->remote = 1;
   strcpy(c->surface, "hw:0");
@@ -154,6 +155,7 @@ int mpcsf_cfg_load(mpcsf_cfg *c, const char *path, char *err, size_t errn) {
       else if (!strcmp(k, "device")) r = 0;   /* stage 1 key, replaced by surface= */
       else if (!strcmp(k, "log_surface")) r = to_int(v, 0, 1, &c->log_surface);
       else if (!strcmp(k, "log_pressure")) r = to_int(v, 0, 1, &c->log_pressure);
+      else if (!strcmp(k, "log_output")) r = to_int(v, 0, 1, &c->log_output);
       else if (!strcmp(k, "max_lines")) r = to_int(v, 1, 100000, &c->max_lines);
       else if (!strcmp(k, "remote")) r = to_int(v, 0, 1, &c->remote);
       else if (!strcmp(k, "surface")) r = *v ? set_str(c->surface, sizeof c->surface, v) : -1;

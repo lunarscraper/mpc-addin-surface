@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MPCSF_SYSEX_KEEP 48   /* bytes of a SysEx kept for the log; the true length is counted */
+#define MPCSF_SYSEX_KEEP 256  /* bytes of a SysEx kept for the log; the true length is counted */
 
 typedef struct {
   uint8_t status;             /* running status, 0 = none */

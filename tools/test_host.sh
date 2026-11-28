@@ -41,6 +41,7 @@ cat "$tmp/surface.log"
 mkdir -p "$tmp/addin"
 cp "$B/libmpc_surface.so" "$tmp/addin/"
 cp etc/surface.conf.example "$tmp/addin/surface.conf"
+echo "remote=1" >> "$tmp/addin/surface.conf"   # the shipped file has the remote off; the test drives it
 LD_PRELOAD="$ASANLIB:$tmp/addin/libmpc_surface.so" "$B/bin/MPC" "$tmp/addin/surface.log" ||
   { cat "$tmp/addin/surface.log" 2>/dev/null; exit 1; }
 grep -q "config $tmp/addin/surface.conf" "$tmp/addin/surface.log" && ! grep -q "unreadable\|problem" "$tmp/addin/surface.log" ||

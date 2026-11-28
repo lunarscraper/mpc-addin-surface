@@ -31,7 +31,7 @@ if [ "$(printf '%s\nGLIBC_2.31\n' "$max" | sort -V | tail -n1)" != GLIBC_2.31 ];
   echo "FAIL: needs $max; the oldest supported MPC OS has glibc 2.31" >&2; exit 1
 fi
 echo "exports:"; sed 's/^/  /' "$OUT/exports.txt"
-unexpected=$(grep -Ev '^snd_rawmidi_(open|close|read|nonblock|poll_descriptors|poll_descriptors_count|poll_descriptors_revents)$' "$OUT/exports.txt" || true)
+unexpected=$(grep -Ev '^snd_rawmidi_(open|close|read|write|nonblock|poll_descriptors|poll_descriptors_count|poll_descriptors_revents)$' "$OUT/exports.txt" || true)
 if [ -n "$unexpected" ]; then echo "FAIL: unexpected exports: $unexpected" >&2; exit 1; fi
 ls -l "$OUT/libmpc_surface.so"
 echo "armhf build OK"

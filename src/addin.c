@@ -9,14 +9,15 @@
  * Monitor:
  *
  * Inside MPC's process only (checked via /proc/self/exe), this hooks libasound's raw MIDI calls:
- *   snd_rawmidi_open   notes every input MPC opens (the built-in control surface is one of them);
+ *   snd_rawmidi_open   notes every input and output MPC opens (the built-in control surface is one);
  *   snd_rawmidi_read   after the real read, copies the bytes MPC just received into a small queue;
+ *   snd_rawmidi_write  after the real write, copies the bytes MPC just sent (pad and button lights);
  *   snd_rawmidi_close  forgets the handle.
  * A logger thread (SCHED_OTHER, all signals blocked) takes the queue, splits it into MIDI messages
  * and writes one log line per message. Nothing is changed, added or held back: MPC sees exactly
  * the bytes the device sent.
  *
- * Read-hook rules: no allocation, no file I/O, no waiting. It takes a mutex with trylock only; when
+ * Read/write-hook rules: no allocation, no file I/O, no waiting. It takes a mutex with trylock only; when
  * the logger holds it at that instant the chunk is counted as dropped instead of waiting for it.
  * In any other process every hook is a plain pass-through.
  */
@@ -48,22 +49,25 @@
 
 typedef struct snd_rawmidi snd_rawmidi_t;   /* opaque, as in libasound */
 
-#define MAX_IN 8
+#define MAX_SLOTS 16           /* inputs and outputs */
 #define QUEUE_BYTES 8192u
 #define CHUNK_MAX 255u
 
 typedef struct {
   _Atomic(snd_rawmidi_t *) h;
   char name[32];
+  int out;                    /* 1: an output (what MPC sends), 0: an input */
   mpcsf_parser parser;        /* logger thread only */
   _Atomic unsigned gen;       /* bumped when the slot gets a new handle: the logger resets the parser */
   unsigned seen_gen;          /* logger thread only */
-} input_slot;
+  mpcsf_msg last;             /* logger thread only, outputs: the last message, to fold repeats */
+  unsigned long repeats;      /* logger thread only: how often `last` came again, not yet reported */
+} io_slot;
 
 static struct {
   int active;                 /* process is MPC and the addin is enabled */
   mpcsf_cfg cfg;
-  input_slot in[MAX_IN];
+  io_slot in[MAX_SLOTS];
   pthread_mutex_t qlock;
   uint8_t queue[QUEUE_BYTES]; /* records: slot, length, bytes */
   uint32_t qlen;
@@ -87,6 +91,7 @@ static struct {
 static int (*real_open)(snd_rawmidi_t **, snd_rawmidi_t **, const char *, int);
 static int (*real_close)(snd_rawmidi_t *);
 static ssize_t (*real_read)(snd_rawmidi_t *, void *, size_t);
+static ssize_t (*real_write)(snd_rawmidi_t *, const void *, size_t);
 static int (*real_nonblock)(snd_rawmidi_t *, int);
 static int (*real_pd_count)(snd_rawmidi_t *);
 static int (*real_pd)(snd_rawmidi_t *, struct pollfd *, unsigned int);
@@ -96,6 +101,7 @@ static void resolve_reals(void) {
   *(void **)&real_open = dlsym(RTLD_NEXT, "snd_rawmidi_open");
   *(void **)&real_close = dlsym(RTLD_NEXT, "snd_rawmidi_close");
   *(void **)&real_read = dlsym(RTLD_NEXT, "snd_rawmidi_read");
+  *(void **)&real_write = dlsym(RTLD_NEXT, "snd_rawmidi_write");
   *(void **)&real_nonblock = dlsym(RTLD_NEXT, "snd_rawmidi_nonblock");
   *(void **)&real_pd_count = dlsym(RTLD_NEXT, "snd_rawmidi_poll_descriptors_count");
   *(void **)&real_pd = dlsym(RTLD_NEXT, "snd_rawmidi_poll_descriptors");
@@ -168,30 +174,55 @@ __attribute__((constructor)) static void mpcsf_ctor(void) {
   }
   mpcsf_parser_init(&g.surf_parser);
   g.active = 1;
+  if (g.cfg.log_output && !real_write) {
+    mpcsf_log("snd_rawmidi_write not found; outputs are not logged");
+    g.cfg.log_output = 0;
+  }
   if (g.cfg.remote) {
     mpcsf_log("active: monitor%s + remote, %d trigger(s):", g.cfg.log_surface ? "" : " (off)", g.cfg.n_maps);
     for (int i = 0; i < g.cfg.n_maps; i++)
       mpcsf_log("  %s ch%d %d = %s", g.cfg.maps[i].trig == MPCSF_TRIG_CC ? "cc" : "note", g.cfg.maps[i].channel,
                 g.cfg.maps[i].number, g.cfg.maps[i].text);
   } else {
-    mpcsf_log("active: monitoring only, nothing is changed");
+    mpcsf_log("active: monitoring only%s, nothing is changed", g.cfg.log_output ? " (inputs and outputs)" : "");
   }
 }
 
 /* ---- logger thread ---------------------------------------------------------------------------- */
 
-static void log_chunk(input_slot *s, const uint8_t *p, unsigned n, int *lines, unsigned long *muted) {
+static int same_msg(const mpcsf_msg *a, const mpcsf_msg *b) {
+  if (a->len != b->len || !a->len) return 0;
+  uint32_t k = a->len < MPCSF_SYSEX_KEEP ? a->len : MPCSF_SYSEX_KEEP;
+  return memcmp(a->bytes, b->bytes, k) == 0;
+}
+
+/* Outputs: MPC may send the same light message again and again; one line says how often. */
+static void flush_repeats(io_slot *s) {
+  if (!s->repeats) return;
+  mpcsf_log("out %-10s (same message %lu more time(s))", s->name, s->repeats);
+  s->repeats = 0;
+}
+
+static void log_chunk(io_slot *s, const uint8_t *p, unsigned n, int *lines, unsigned long *muted) {
   unsigned gen = atomic_load(&s->gen);
-  if (gen != s->seen_gen) { mpcsf_parser_init(&s->parser); s->seen_gen = gen; }
+  if (gen != s->seen_gen) {
+    mpcsf_parser_init(&s->parser); s->seen_gen = gen;
+    s->last.len = 0; s->repeats = 0;
+  }
   mpcsf_msg m;
-  char text[256];
+  static char text[1024];
   for (unsigned i = 0; i < n; i++) {
     if (!mpcsf_parser_feed(&s->parser, p[i], &m)) continue;
     if (m.bytes[0] == 0xF8 || m.bytes[0] == 0xFE) continue;        /* clock, active sensing */
     if (!g.cfg.log_pressure && mpcsf_msg_is_pressure(&m)) continue;
+    if (s->out) {
+      if (same_msg(&m, &s->last)) { s->repeats++; continue; }
+      flush_repeats(s);
+      s->last = m;
+    }
     if (*lines >= g.cfg.max_lines) { (*muted)++; continue; }
     (*lines)++;
-    mpcsf_log("in %-10s %s", s->name, mpcsf_msg_describe(&m, text, sizeof text));
+    mpcsf_log("%s %-10s %s", s->out ? "out" : "in", s->name, mpcsf_msg_describe(&m, text, sizeof text));
   }
 }
 
@@ -213,13 +244,14 @@ static void *logger_main(void *arg) {
     for (uint32_t o = 0; o + 2 <= n;) {
       unsigned slot = local[o], len = local[o + 1];
       o += 2;
-      if (o + len > n || slot >= MAX_IN) break;
+      if (o + len > n || slot >= MAX_SLOTS) break;
       log_chunk(&g.in[slot], local + o, len, &lines, &muted);
       o += len;
     }
     time_t now = time(NULL);
     if (now != second) {
       second = now;
+      for (int i = 0; i < MAX_SLOTS; i++) if (g.in[i].out) flush_repeats(&g.in[i]);
       if (muted) mpcsf_log("... %lu more message(s) in that second not logged (max_lines=%d)", muted, g.cfg.max_lines);
       unsigned long d = atomic_load(&g.dropped);
       if (d != last_dropped) { mpcsf_log("... %lu chunk(s) not logged (queue busy or full)", d - last_dropped); last_dropped = d; }
@@ -475,6 +507,22 @@ static void start_remote(void) { start_thread(remote_main, "surface-remote"); }
 
 /* ---- hooks ------------------------------------------------------------------------------------ */
 
+/* A free slot for a handle MPC just opened; 1 if it got one. */
+static int take_slot(snd_rawmidi_t *h, const char *nm, int out) {
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    snd_rawmidi_t *none = NULL;
+    /* the name is written before the handle is published; the hooks only compare handles */
+    if (atomic_load(&g.in[i].h)) continue;
+    snprintf(g.in[i].name, sizeof g.in[i].name, "%s", nm);
+    g.in[i].out = out;
+    atomic_fetch_add(&g.in[i].gen, 1);
+    if (!atomic_compare_exchange_strong(&g.in[i].h, &none, h)) continue;
+    pthread_once(&g.once, start_logger);
+    return 1;
+  }
+  return 0;
+}
+
 static inline int is_surf(snd_rawmidi_t *h) {
   return h && g.cfg.remote && atomic_load_explicit(&g.surf, memory_order_relaxed) == h;
 }
@@ -485,20 +533,13 @@ EXPORT int snd_rawmidi_open(snd_rawmidi_t **inp, snd_rawmidi_t **outp, const cha
   int r = real_open(inp, outp, name, mode);
   if (r < 0 || !g.active) return r;
   const char *nm = name ? name : "?";
-  if (outp && *outp && !(inp && *inp)) mpcsf_log("output opened: %s", nm);
-  if (!(inp && *inp)) return r;
-  int logging = 0;
-  for (int i = 0; i < MAX_IN && g.cfg.log_surface; i++) {
-    snd_rawmidi_t *none = NULL;
-    /* the name is written before the handle is published; the read hook only compares handles */
-    if (atomic_load(&g.in[i].h)) continue;
-    snprintf(g.in[i].name, sizeof g.in[i].name, "%s", nm);
-    atomic_fetch_add(&g.in[i].gen, 1);
-    if (!atomic_compare_exchange_strong(&g.in[i].h, &none, *inp)) continue;
-    logging = 1;
-    pthread_once(&g.once, start_logger);
-    break;
+  if (outp && *outp) {
+    int out_logging = g.cfg.log_surface && g.cfg.log_output && take_slot(*outp, nm, 1);
+    if (!(inp && *inp)) mpcsf_log("output opened: %s%s", nm, out_logging ? " (logging)" : "");
+    else if (out_logging) mpcsf_log("output opened: %s (logging)", nm);
   }
+  if (!(inp && *inp)) return r;
+  int logging = g.cfg.log_surface && take_slot(*inp, nm, 0);
   int surface = 0;
   if (g.cfg.remote && strstr(nm, g.cfg.surface)) {
     snd_rawmidi_t *none = NULL;
@@ -520,9 +561,10 @@ EXPORT int snd_rawmidi_close(snd_rawmidi_t *h) {
   if (g.active && h) {
     snd_rawmidi_t *want = h;
     if (atomic_compare_exchange_strong(&g.surf, &want, NULL)) mpcsf_log("control surface closed");
-    for (int i = 0; i < MAX_IN; i++) {
+    for (int i = 0; i < MAX_SLOTS; i++) {
       want = h;
-      if (atomic_compare_exchange_strong(&g.in[i].h, &want, NULL)) mpcsf_log("input closed: %s", g.in[i].name);
+      if (atomic_compare_exchange_strong(&g.in[i].h, &want, NULL))
+        mpcsf_log("%s closed: %s", g.in[i].out ? "output" : "input", g.in[i].name);
     }
   }
   return real_close(h);
@@ -570,10 +612,10 @@ EXPORT int snd_rawmidi_poll_descriptors_revents(snd_rawmidi_t *h, struct pollfd 
   return r;
 }
 
-/* Monitor: a copy of what MPC just received, for the logger thread. */
+/* Monitor: a copy of what MPC just received or sent, for the logger thread. */
 static void tap(snd_rawmidi_t *h, const void *buf, size_t len) {
   int slot = -1;
-  for (int i = 0; i < MAX_IN; i++)
+  for (int i = 0; i < MAX_SLOTS; i++)
     if (atomic_load_explicit(&g.in[i].h, memory_order_relaxed) == h) { slot = i; break; }
   if (slot < 0) return;
   atomic_fetch_add_explicit(&g.chunks, 1, memory_order_relaxed);
@@ -622,6 +664,15 @@ EXPORT ssize_t snd_rawmidi_read(snd_rawmidi_t *h, void *buf, size_t size) {
     for (ssize_t i = 0; i < r; i++) mpcsf_parser_feed(&g.surf_parser, ((const uint8_t *)buf)[i], &m);
   }
   tap(h, buf, (size_t)r);
+  return r;
+}
+
+/* Monitor: MPC's bytes to a device (the lights of pads and buttons), unchanged; a copy for the log. */
+EXPORT ssize_t snd_rawmidi_write(snd_rawmidi_t *h, const void *buf, size_t size) {
+  if (!real_write) resolve_reals();
+  if (!real_write) return -ENOSYS;
+  ssize_t r = real_write(h, buf, size);
+  if (r > 0 && g.active && g.cfg.log_output && buf) tap(h, buf, (size_t)r);
   return r;
 }
 

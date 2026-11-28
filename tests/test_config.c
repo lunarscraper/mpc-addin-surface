@@ -10,7 +10,7 @@ int main(void) {
   char err[160];
   CHECK_EQ(mpcsf_cfg_load(&c, "/nonexistent/surface.conf", err, sizeof err), -1);
   CHECK_EQ(c.enabled, 1); CHECK_EQ(c.max_lines, 200); CHECK(!strcmp(c.log_path, "auto"));
-  CHECK_EQ(c.remote, 1); CHECK_EQ(c.n_maps, 3);
+  CHECK_EQ(c.remote, 1); CHECK_EQ(c.n_maps, 3); CHECK_EQ(c.log_output, 1);
   CHECK_EQ(c.maps[0].trig, MPCSF_TRIG_CC); CHECK_EQ(c.maps[0].channel, 16); CHECK_EQ(c.maps[0].number, 102);
   CHECK_EQ(c.maps[0].n_steps, 1); CHECK_EQ(c.maps[0].steps[0].kind, MPCSF_STEP_TAP); CHECK_EQ(c.maps[0].steps[0].note, 0x03);
   CHECK_EQ(c.maps[2].n_steps, 3);
@@ -22,11 +22,11 @@ int main(void) {
   int fd = mkstemp(path);
   CHECK(fd >= 0);
   /* a stage 1 file (no trigger lines, the old device= key): accepted, default triggers stay */
-  const char *old = "# comment\n enabled = 0 \nlog=\ndevice=hw:0   # the surface\nlog_pressure=1\nmax_lines=50\n";
+  const char *old = "# comment\n enabled = 0 \nlog=\ndevice=hw:0   # the surface\nlog_pressure=1\nmax_lines=50\nlog_output=0\n";
   CHECK_EQ(write(fd, old, strlen(old)), (long long)strlen(old));
   close(fd);
   CHECK_EQ(mpcsf_cfg_load(&c, path, err, sizeof err), 0);
-  CHECK_EQ(c.enabled, 0); CHECK(!strcmp(c.log_path, "")); CHECK_EQ(c.log_pressure, 1); CHECK_EQ(c.max_lines, 50);
+  CHECK_EQ(c.enabled, 0); CHECK(!strcmp(c.log_path, "")); CHECK_EQ(c.log_pressure, 1); CHECK_EQ(c.max_lines, 50); CHECK_EQ(c.log_output, 0);
   CHECK_EQ(c.n_maps, 3);
 
   /* own triggers replace the defaults */

@@ -22,7 +22,7 @@ void mpcsf_log(const char *fmt, ...) {
   if (log_fd < 0) return;
   struct stat st;
   if (fstat(log_fd, &st) == 0 && st.st_size > LOG_MAX && ftruncate(log_fd, 0) != 0) return;
-  char line[512];
+  char line[1200];
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   struct tm tm;

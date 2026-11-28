@@ -14,7 +14,7 @@ static int feed(mpcsf_parser *p, const uint8_t *b, int n, mpcsf_msg *out, int ma
 int main(void) {
   mpcsf_parser p;
   mpcsf_msg m[8];
-  char t[256];
+  char t[1024];
 
   /* note on, running status, realtime byte inside a message */
   mpcsf_parser_init(&p);
@@ -47,11 +47,18 @@ int main(void) {
   CHECK_EQ(feed(&p, d, sizeof d, m, 8), 2);
   CHECK(!strcmp(mpcsf_msg_describe(&m[1], t, sizeof t), "F0 47 7F 40 F7  sysex  5 bytes"));
   mpcsf_parser_init(&p);
-  uint8_t big[204];
-  big[0] = 0xF0; memset(big + 1, 0x11, 202); big[203] = 0xF7;
+  uint8_t big[304];
+  big[0] = 0xF0; memset(big + 1, 0x11, 302); big[303] = 0xF7;
   CHECK_EQ(feed(&p, big, sizeof big, m, 8), 1);
-  CHECK_EQ(m[0].len, 204);
-  CHECK(strstr(mpcsf_msg_describe(&m[0], t, sizeof t), "sysex  204 bytes ...") != NULL);
+  CHECK_EQ(m[0].len, 304);
+  CHECK(strstr(mpcsf_msg_describe(&m[0], t, sizeof t), "sysex  304 bytes ...") != NULL);
+  /* a pad-light SysEx of 200 bytes is kept and shown whole */
+  mpcsf_parser_init(&p);
+  big[0] = 0xF0; memset(big + 1, 0x22, 198); big[199] = 0xF7;
+  CHECK_EQ(feed(&p, big, 200, m, 8), 1);
+  CHECK_EQ(m[0].len, 200);
+  mpcsf_msg_describe(&m[0], t, sizeof t);
+  CHECK(strstr(t, "22 F7  sysex  200 bytes") != NULL && strstr(t, "...") == NULL);
 
   /* stray data without a status is ignored; pitch bend centre */
   mpcsf_parser_init(&p);

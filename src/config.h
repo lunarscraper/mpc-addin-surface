@@ -26,6 +26,7 @@ typedef struct {
   char log_path[192];   /* "auto": surface.log next to the .so; "": none */
   int log_surface;      /* log what the control surface sends (stage 1) */
   int log_pressure;
+  int log_output;       /* also log what MPC sends to MIDI outputs (lights of pads and buttons) */
   int max_lines;        /* per second */
 
   int remote;           /* external MIDI triggers press buttons */

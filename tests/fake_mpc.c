@@ -23,11 +23,12 @@ int snd_rawmidi_poll_descriptors_count(fake_rawmidi *);
 int snd_rawmidi_poll_descriptors(fake_rawmidi *, struct pollfd *, unsigned int);
 int snd_rawmidi_poll_descriptors_revents(fake_rawmidi *, struct pollfd *, unsigned int, unsigned short *);
 ssize_t snd_rawmidi_read(fake_rawmidi *, void *, size_t);
+ssize_t snd_rawmidi_write(fake_rawmidi *, const void *, size_t);
 void fake_dev_write(const void *, size_t);
 void fake_seq_push(int type, int ch, int num, int val, int src);
-extern int fake_open_calls, fake_close_calls, fake_connects[8][2], fake_n_connects, fake_port_caps;
+extern int fake_written, fake_open_calls, fake_close_calls, fake_connects[8][2], fake_n_connects, fake_port_caps;
 
-static char logtext[32768];
+static char logtext[65536];
 static void slurp(const char *path) {
   FILE *f = fopen(path, "r");
   logtext[0] = 0;
@@ -130,7 +131,17 @@ int main(int argc, char **argv) {
   CHECK(!memcmp(buf, "\x90\x04\x7F", 3));
   CHECK_EQ(t_delivered(), 8);
 
-  /* 4. a note trigger nobody mapped does nothing; the listener only connected to the controller */
+  /* 4. monitor, outputs: MPC's light messages reach the device unchanged and are logged; repeats fold */
+  static const unsigned char led[] = {0x90, 0x36, 0x05, 0x90, 0x36, 0x05, 0x90, 0x36, 0x05, 0xB0, 0x10, 0x7F};
+  CHECK_EQ(snd_rawmidi_write(out, led, sizeof led), (ssize_t)sizeof led);
+  unsigned char sx[100];
+  sx[0] = 0xF0; memset(sx + 1, 0x33, 98); sx[99] = 0xF7;
+  CHECK_EQ(snd_rawmidi_write(out, sx, 40), 40);                     /* a SysEx split over two writes */
+  CHECK_EQ(snd_rawmidi_write(out, sx + 40, 60), 60);
+  CHECK_EQ(fake_written, (int)sizeof led + 100);
+  CHECK_EQ(snd_rawmidi_write(in, led, 3), -EINVAL);                 /* not an output: passed through */
+
+  /* 5. a note trigger nobody mapped does nothing; the listener only connected to the controller */
   CHECK_EQ(snd_rawmidi_nonblock(in, 1), 0);
   fake_seq_push(6, 0, 60, 100, 24);
   CHECK_EQ(poll_read(buf, sizeof buf, 300), -2000);
@@ -139,7 +150,7 @@ int main(int argc, char **argv) {
   CHECK_EQ(fake_connects[1][0], 24); CHECK_EQ(fake_connects[1][1], 0);    /* the controller's readable port */
   CHECK_EQ(fake_port_caps, 0x82);                                         /* write + no-export */
 
-  usleep(100 * 1000);   /* the logger thread wakes every 10 ms */
+  usleep(1200 * 1000);  /* the logger: every 10 ms; repeats are reported at the next full second */
   CHECK_EQ(snd_rawmidi_close(in), 0);
   CHECK_EQ(snd_rawmidi_close(out), 0);
   CHECK_EQ(snd_rawmidi_close(out2), 0);
@@ -148,7 +159,11 @@ int main(int argc, char **argv) {
   slurp(argv[1]);
   CHECK(strstr(logtext, "active: monitor + remote, 3 trigger(s)") != NULL);
   CHECK(strstr(logtext, "input opened: hw:0,0,1 (logging) (control surface, non-blocking)") != NULL);
-  CHECK(strstr(logtext, "output opened: hw:0,0,0") != NULL);
+  CHECK(strstr(logtext, "output opened: hw:0,0,0 (logging)") != NULL);
+  CHECK(strstr(logtext, "out hw:0,0,1   90 36 05  note-on  ch1 note 54 vel 5") != NULL);
+  CHECK(strstr(logtext, "out hw:0,0,1   (same message 2 more time(s))") != NULL);
+  CHECK(strstr(logtext, "out hw:0,0,1   B0 10 7F  cc  ch1 cc 16 value 127") != NULL);
+  CHECK(strstr(logtext, "33 33 F7  sysex  100 bytes") != NULL);
   CHECK(strstr(logtext, "in hw:0,0,1   90 03 7F  note-on  ch1 note 3 vel 127") != NULL);
   CHECK(strstr(logtext, "90 03 00  note-off(on, vel 0)  ch1 note 3 vel 0") != NULL);
   CHECK(strstr(logtext, "poly-pressure") == NULL);

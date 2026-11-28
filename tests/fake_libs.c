@@ -34,6 +34,13 @@ int snd_rawmidi_open(fake_rawmidi **inp, fake_rawmidi **outp, const char *name, 
   if (outp) *outp = calloc(1, sizeof **outp);
   return 0;
 }
+int fake_written;
+ssize_t snd_rawmidi_write(fake_rawmidi *h, const void *buf, size_t size) {
+  (void)buf;
+  if (!h || h->is_input) return -EINVAL;
+  fake_written += (int)size;
+  return (ssize_t)size;
+}
 int snd_rawmidi_close(fake_rawmidi *h) { fake_close_calls++; free(h); return 0; }
 int snd_rawmidi_nonblock(fake_rawmidi *h, int nb) { h->nonblock = nb != 0; return 0; }
 int snd_rawmidi_poll_descriptors_count(fake_rawmidi *h) { (void)h; return 1; }
