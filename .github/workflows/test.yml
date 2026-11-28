@@ -19,7 +19,7 @@ jobs:
         with: { path: mpc-addin-surface }
       - uses: actions/checkout@v4
         with:
-          repository: sd88me/mpc-vst-plugins
+          repository: open-mpc/mpc-vst-plugins
           ref: a4b8f861d07153a2b387d7520331f532f7247502
           path: mpc-vst-plugins
       - run: sudo apt-get install -y -q busybox

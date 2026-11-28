@@ -17,7 +17,7 @@ on:
 
 jobs:
   addin:
-    uses: sd88me/mpc-vst-plugins/.github/workflows/addin-release.yml@a4b8f861d07153a2b387d7520331f532f7247502
+    uses: open-mpc/mpc-vst-plugins/.github/workflows/addin-release.yml@a4b8f861d07153a2b387d7520331f532f7247502
     permissions: { contents: write }
     with:
       tag: surface-addin-v${{ inputs.version }}
